@@ -8,6 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
-
+.vscode
 node_modules/
 backend/uploads
