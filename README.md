@@ -12,6 +12,13 @@
 - `backend/`：Python FastAPI 服务
 - `backend/docs/`：可选本地文档（启动时自动索引 `.txt/.md`）
 
+## 后端实现（已分离）
+
+- Python 后端文档：`backend/`（沿用当前 README 的 Python 说明）
+- C++ 后端文档：`backend_cpp/README.md`（独立构建与运行说明）
+
+> Python 与 C++ 后端的文档目录和上传目录分别独立，互不影响。
+
 ## 1) 启动后端
 
 ```bash
