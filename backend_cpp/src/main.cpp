@@ -198,8 +198,68 @@ bool utf8_decode_at(const std::string &s, std::size_t i, uint32_t &cp, std::size
     return false;
 }
 
+void append_utf8_codepoint(std::string &out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::string sanitize_utf8(const std::string &input) {
+    std::string out;
+    out.reserve(input.size());
+
+    std::size_t i = 0;
+    while (i < input.size()) {
+        uint32_t cp = 0;
+        std::size_t len = 0;
+        if (utf8_decode_at(input, i, cp, len)) {
+            if (cp == 0) {
+                ++i;
+                continue;
+            }
+            append_utf8_codepoint(out, cp);
+            i += len;
+        } else {
+            append_utf8_codepoint(out, 0xFFFD);
+            ++i;
+        }
+    }
+    return out;
+}
+
+void sanitize_json_strings(json &value) {
+    if (value.is_string()) {
+        value = sanitize_utf8(value.get<std::string>());
+        return;
+    }
+    if (value.is_array()) {
+        for (auto &item : value) {
+            sanitize_json_strings(item);
+        }
+        return;
+    }
+    if (value.is_object()) {
+        for (auto &item : value.items()) {
+            sanitize_json_strings(item.value());
+        }
+    }
+}
+
 std::vector<std::string> tokenize(const std::string &text) {
     std::vector<std::string> tokens;
+    std::vector<std::string> cjk_stream;
     std::size_t i = 0;
 
     while (i < text.size()) {
@@ -215,6 +275,7 @@ std::vector<std::string> tokenize(const std::string &text) {
                 }
             }
             tokens.push_back(to_lower_ascii(text.substr(start, i - start)));
+            cjk_stream.clear();
             continue;
         }
 
@@ -222,10 +283,21 @@ std::vector<std::string> tokenize(const std::string &text) {
         std::size_t len = 0;
         if (utf8_decode_at(text, i, codepoint, len)) {
             if (codepoint >= 0x4E00 && codepoint <= 0x9FFF) {
-                tokens.push_back(text.substr(i, len));
+                std::string ch = text.substr(i, len);
+                tokens.push_back(ch);
+                cjk_stream.push_back(ch);
+
+                if (cjk_stream.size() >= 2) {
+                    const std::string &prev = cjk_stream[cjk_stream.size() - 2];
+                    const std::string &curr = cjk_stream[cjk_stream.size() - 1];
+                    tokens.push_back(prev + curr);
+                }
+            } else {
+                cjk_stream.clear();
             }
             i += len;
         } else {
+            cjk_stream.clear();
             ++i;
         }
     }
@@ -234,19 +306,40 @@ std::vector<std::string> tokenize(const std::string &text) {
 }
 
 std::vector<std::string> split_chunks(const std::string &text, int chunk_size, int overlap) {
-    std::string cleaned = trim(text);
+    std::string cleaned = sanitize_utf8(trim(text));
     if (cleaned.empty()) {
         return {};
     }
-    if (static_cast<int>(cleaned.size()) <= chunk_size) {
+
+    std::vector<std::size_t> codepoint_offsets;
+    codepoint_offsets.reserve(cleaned.size() + 1);
+    codepoint_offsets.push_back(0);
+
+    std::size_t i = 0;
+    while (i < cleaned.size()) {
+        uint32_t cp = 0;
+        std::size_t len = 0;
+        if (utf8_decode_at(cleaned, i, cp, len)) {
+            i += len;
+        } else {
+            ++i;
+        }
+        codepoint_offsets.push_back(i);
+    }
+
+    int total_codepoints = static_cast<int>(codepoint_offsets.size()) - 1;
+    if (total_codepoints <= chunk_size) {
         return {cleaned};
     }
 
     int step = std::max(1, chunk_size - overlap);
     std::vector<std::string> chunks;
-    for (int start = 0; start < static_cast<int>(cleaned.size()); start += step) {
-        int end = std::min(start + chunk_size, static_cast<int>(cleaned.size()));
-        std::string piece = trim(cleaned.substr(start, end - start));
+    for (int start_cp = 0; start_cp < total_codepoints; start_cp += step) {
+        int end_cp = std::min(start_cp + chunk_size, total_codepoints);
+
+        std::size_t byte_start = codepoint_offsets[static_cast<std::size_t>(start_cp)];
+        std::size_t byte_end = codepoint_offsets[static_cast<std::size_t>(end_cp)];
+        std::string piece = trim(cleaned.substr(byte_start, byte_end - byte_start));
         if (!piece.empty()) {
             chunks.push_back(std::move(piece));
         }
@@ -363,7 +456,7 @@ std::string extract_text_from_pdf(const fs::path &path) {
     }
     std::string cmd = "pdftotext -q " + shell_escape(path.string()) + " - 2>/dev/null";
     CommandResult res = run_command_capture(cmd);
-    std::string output = trim(res.output);
+    std::string output = sanitize_utf8(trim(res.output));
     if (output.empty()) {
         throw std::runtime_error("PDF 未提取到可用文本");
     }
@@ -379,7 +472,7 @@ std::string extract_text_from_doc(const fs::path &path) {
     if (res.exit_code != 0) {
         throw std::runtime_error("DOC 解析失败: " + trim(res.output));
     }
-    std::string output = trim(res.output);
+    std::string output = sanitize_utf8(trim(res.output));
     if (output.empty()) {
         throw std::runtime_error("DOC 未提取到可用文本");
     }
@@ -399,7 +492,7 @@ std::string extract_text_from_docx(const fs::path &path) {
         throw std::runtime_error("DOCX 缺少 word/document.xml");
     }
 
-    std::string text = strip_markup_to_text(document_xml.value());
+    std::string text = sanitize_utf8(strip_markup_to_text(document_xml.value()));
     if (text.empty()) {
         throw std::runtime_error("DOCX 未提取到可用文本");
     }
@@ -493,7 +586,7 @@ std::string extract_text_from_epub(const fs::path &path) {
     for (const auto &internal_path : spine_paths) {
         auto markup = zip_read_entry(archive, internal_path);
         if (!markup.has_value()) continue;
-        std::string part = strip_markup_to_text(markup.value());
+        std::string part = sanitize_utf8(strip_markup_to_text(markup.value()));
         if (!part.empty()) {
             text_parts.push_back(std::move(part));
         }
@@ -510,7 +603,7 @@ std::string extract_text_from_epub(const fs::path &path) {
         if (i > 0) joined << "\n\n";
         joined << text_parts[i];
     }
-    return joined.str();
+    return sanitize_utf8(joined.str());
 }
 
 std::string extract_text_from_path(const fs::path &path) {
@@ -532,7 +625,7 @@ std::string extract_text_from_path(const fs::path &path) {
     if (looks_like_text_file(path)) {
         std::string content = read_file_all(path);
         content.erase(std::remove(content.begin(), content.end(), '\0'), content.end());
-        return trim(content);
+        return sanitize_utf8(trim(content));
     }
 
     throw std::runtime_error("不支持的文件类型: " + path.filename().string());
@@ -677,14 +770,57 @@ struct AppState {
     SimpleRAGStore rag;
 };
 
-fs::path detect_base_dir() {
+bool has_data_dirs(const fs::path &p) {
+    return fs::exists(p / "docs") && fs::exists(p / "uploads");
+}
+
+fs::path detect_base_dir(const char *argv0) {
     fs::path cwd = fs::current_path();
-    if (fs::exists(cwd / "docs") && fs::exists(cwd / "uploads")) {
-        return cwd;
+
+    if (argv0 != nullptr && std::string(argv0).size() > 0) {
+        try {
+            fs::path exe_path(argv0);
+            if (exe_path.is_relative()) {
+                exe_path = cwd / exe_path;
+            }
+            exe_path = fs::weakly_canonical(exe_path);
+
+            fs::path exe_dir = exe_path.parent_path();
+            if (exe_dir.filename() == "bin") {
+                fs::path parent = exe_dir.parent_path();
+                if (!parent.empty()) {
+                    return parent;
+                }
+            }
+            if (has_data_dirs(exe_dir)) {
+                return exe_dir;
+            }
+            if (has_data_dirs(exe_dir.parent_path())) {
+                return exe_dir.parent_path();
+            }
+            if (has_data_dirs(exe_dir.parent_path() / "backend_cpp")) {
+                return exe_dir.parent_path() / "backend_cpp";
+            }
+        } catch (...) {
+        }
     }
-    if (fs::exists(cwd / "backend_cpp" / "docs") && fs::exists(cwd / "backend_cpp" / "uploads")) {
-        return cwd / "backend_cpp";
+
+    fs::path probe = cwd;
+    while (true) {
+        if (has_data_dirs(probe)) {
+            return probe;
+        }
+        if (has_data_dirs(probe / "backend_cpp")) {
+            return probe / "backend_cpp";
+        }
+
+        fs::path parent = probe.parent_path();
+        if (parent == probe || parent.empty()) {
+            break;
+        }
+        probe = parent;
     }
+
     return cwd;
 }
 
@@ -726,6 +862,79 @@ void save_stored_documents(const AppState &state, const std::vector<StoredDocume
         });
     }
     write_file_all(state.metadata_file, arr.dump(2));
+}
+
+void migrate_legacy_bin_uploads_if_needed(const AppState &state) {
+    fs::path legacy_uploads_dir = state.base_dir / "bin" / "uploads";
+    fs::path legacy_metadata = legacy_uploads_dir / "metadata.json";
+    if (!fs::exists(legacy_metadata)) {
+        return;
+    }
+
+    auto current_docs = load_stored_documents(state);
+    std::unordered_set<std::string> existing_ids;
+    for (const auto &doc : current_docs) {
+        existing_ids.insert(doc.id);
+    }
+
+    std::vector<StoredDocument> legacy_docs;
+    try {
+        auto content = read_file_all(legacy_metadata);
+        auto arr = json::parse(content);
+        if (arr.is_array()) {
+            for (const auto &item : arr) {
+                legacy_docs.push_back(StoredDocument{
+                    item.value("id", ""),
+                    item.value("name", ""),
+                    item.value("path", ""),
+                    item.value("size", static_cast<std::size_t>(0)),
+                });
+            }
+        }
+    } catch (...) {
+        return;
+    }
+
+    bool changed = false;
+    for (auto &doc : legacy_docs) {
+        if (doc.id.empty() || existing_ids.count(doc.id) > 0) {
+            continue;
+        }
+
+        fs::path old_path(doc.path);
+        if (!fs::exists(old_path)) {
+            fs::path fallback = legacy_uploads_dir / fs::path(doc.path).filename();
+            if (fs::exists(fallback)) {
+                old_path = fallback;
+            }
+        }
+        if (!fs::exists(old_path)) {
+            continue;
+        }
+
+        fs::path new_path = state.uploads_dir / old_path.filename();
+        try {
+            if (!fs::exists(new_path)) {
+                fs::rename(old_path, new_path);
+            }
+        } catch (...) {
+            try {
+                fs::copy_file(old_path, new_path, fs::copy_options::overwrite_existing);
+                fs::remove(old_path);
+            } catch (...) {
+                continue;
+            }
+        }
+
+        doc.path = new_path.string();
+        current_docs.push_back(doc);
+        existing_ids.insert(doc.id);
+        changed = true;
+    }
+
+    if (changed) {
+        save_stored_documents(state, current_docs);
+    }
 }
 
 std::vector<std::string> load_local_documents(const AppState &state) {
@@ -798,6 +1007,7 @@ std::string chat_completion(
         {"messages", messages},
         {"temperature", temperature},
     };
+    sanitize_json_strings(payload);
     std::string payload_str = payload.dump();
 
     CURL *curl = curl_easy_init();
@@ -844,7 +1054,7 @@ std::string chat_completion(
     const auto &content = message["content"];
 
     if (content.is_string()) {
-        return trim(content.get<std::string>());
+        return sanitize_utf8(trim(content.get<std::string>()));
     }
 
     if (content.is_array()) {
@@ -857,10 +1067,10 @@ std::string chat_completion(
                 first = false;
             }
         }
-        return trim(joined.str());
+        return sanitize_utf8(trim(joined.str()));
     }
 
-    return trim(content.dump());
+    return sanitize_utf8(trim(content.dump()));
 }
 
 void add_cors_headers(crow::response &res);
@@ -882,10 +1092,13 @@ struct CorsMiddleware {
 };
 
 crow::response make_json_response(int status, const json &body) {
+    json safe_body = body;
+    sanitize_json_strings(safe_body);
+
     crow::response res;
     res.code = status;
     res.set_header("Content-Type", "application/json; charset=utf-8");
-    res.body = body.dump();
+    res.body = safe_body.dump();
     add_cors_headers(res);
     return res;
 }
@@ -898,11 +1111,11 @@ void add_cors_headers(crow::response &res) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     AppState state;
-    state.base_dir = detect_base_dir();
+    state.base_dir = detect_base_dir(argc > 0 ? argv[0] : nullptr);
     state.docs_dir = state.base_dir / "docs";
     state.uploads_dir = state.base_dir / "uploads";
     state.metadata_file = state.uploads_dir / "metadata.json";
@@ -912,6 +1125,8 @@ int main() {
     if (!fs::exists(state.metadata_file)) {
         write_file_all(state.metadata_file, "[]\n");
     }
+
+    migrate_legacy_bin_uploads_if_needed(state);
 
     {
         std::lock_guard<std::mutex> lk(state.mu);
